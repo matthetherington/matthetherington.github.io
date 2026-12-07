@@ -5,15 +5,18 @@ categories: [Windows, Azure Virtual Desktop]
 tags: [fslogix, dpapi, credhist, troubleshooting]
 ---
 
-Sign-in on our Azure Virtual Desktop hosts sometimes stayed at “Please wait
-for the User Profile Service” for a few minutes. I could sign out afterwards
-and sign back in to the same host in seconds. We use FSLogix with Azure Files
-and a storage account key. The profile disk attached quickly even on a slow
-sign-in.
+Several users on our Azure Virtual Desktop hosts waited around 10 minutes
+at “Please wait for the User Profile Service.” In the worst case I remember,
+one user waited more than 25 minutes and had about 800 `CREDHIST` entries.
+My account was less affected: I could sign out after a slow sign-in and get
+back in to the same host in seconds.
+
+We use FSLogix with Azure Files and a storage account key. In the logs I
+checked, the profile disk attached quickly even on a slow sign-in.
 
 ## What the logs and trace showed
 
-In one slow sign-in, the FSLogix profile log
+In one of the shorter cases, the FSLogix profile log
 (`C:\ProgramData\FSLogix\Logs\Profile`) recorded a `loadProfile` time of 3.7
 seconds, followed by a gap of **2 minutes 19 seconds** between
 `End Session: Logon` and `Begin Session: Post Profiles Logon`. The FSLogix log
@@ -45,7 +48,8 @@ keeps encrypted credential history in a file called **`CREDHIST`** in the
 user’s `AppData\Roaming\Microsoft\Protect` folder. That history helps Windows
 keep older protected data readable when credentials change. Processing a
 large history can delay sign-in. In Liu’s case, processing took roughly one
-second per key, so hundreds of keys meant several minutes of work.
+second per key. That was an observation from that trace, not a way to predict
+the total sign-in time from the number of `CREDHIST` entries.
 
 A large `CREDHIST` is a useful clue, not a diagnosis on its own. We also found
 `LoadCredKeyFromProfile` missing on a session host. It’s worth checking that
