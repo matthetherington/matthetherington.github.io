@@ -5,62 +5,76 @@ categories: [Windows, Azure Virtual Desktop]
 tags: [fslogix, dpapi, credhist, troubleshooting]
 ---
 
-Several users on our Azure Virtual Desktop hosts spent around 10 minutes on
-the “Please wait for the User Profile Service” screen. In the worst case I
-remember, one user waited more than 25 minutes. Their Windows credential
-history file (`CREDHIST`) had about 800 entries. My account was less affected:
-after a slow sign-in, I could sign out and sign back in to the same host in
-seconds.
+A colleague mentioned in passing that they were waiting more than 25 minutes
+every day to sign in to Azure Virtual Desktop. They said it like it was just
+part of the morning routine. I was alarmed. Several other users were waiting
+around 10 minutes, often at “Please wait for the User Profile Service.”
 
-We use FSLogix with Azure Files and a storage account key. In the logs I
-checked, the profile disk attached quickly even on a slow sign-in.
+My account was less affected. I could get a slow sign-in, sign out, and get
+back into the same host in seconds. I wanted to find out what Windows was
+doing during the wait.
 
-## What the logs and trace showed
+## 1. Find the gap in the FSLogix logs
 
-In one of the shorter cases, the FSLogix profile log
-(`C:\ProgramData\FSLogix\Logs\Profile`) recorded 3.7 seconds for `loadProfile`.
-Then there was a gap of **2 minutes 19 seconds** between
-`End Session: Logon` and `Begin Session: Post Profiles Logon`. The FSLogix log
-didn’t explain what was happening in between. In Event Viewer, the
-**User Profile Service → Operational** log showed `UsrClass.dat` loading
-(event 5) at the start of the gap. “Finished processing user logon
-notification” (event 2) appeared just before the gap ended. Upgrading FSLogix
-didn’t resolve the delay.
+We use FSLogix with Azure Files and a storage account key. I started with
+`C:\ProgramData\FSLogix\Logs\Profile` to see if the profile disk was taking a
+long time to attach. In one of the shorter cases, the log recorded just 3.7
+seconds for `loadProfile`. What stood out was the **2 minutes 19 seconds**
+between `End Session: Logon` and `Begin Session: Post Profiles Logon`. The
+disk was already attached, and the FSLogix log didn’t say what was happening
+in between.
+
+I checked the same time window in Event Viewer under **User Profile Service →
+Operational**. Event 5 showed that Windows loaded `UsrClass.dat`, part of the
+user’s registry, at the start of the gap. Event 2, “Finished processing user
+logon notification,” didn’t appear until just before the gap ended. That
+put the wait after the disk and registry had loaded, but before Windows had
+finished processing the profile.
+
+## 2. Capture a slow sign-in and look for DPAPI work
 
 I recorded a slow sign-in with Windows Performance Recorder (WPR) and opened
-the trace in Windows Performance Analyzer (WPA). A thread in `lsass.exe`,
-the Windows security process, was doing sustained CPU work in `cloudAP.dll`,
-`dpapisrv.dll`, and `bcryptprimitives.dll`. That gave me a lead: Windows was
-spending time processing credentials. What I hadn’t established from that
-trace was whether the work lined up with the gap in the FSLogix log.
+the trace in Windows Performance Analyzer (WPA). I initially looked at Office
+update and Intune activity, but their log timings didn’t explain the wait.
+Back in the trace, I found a thread in `lsass.exe`, the Windows security
+process, spending CPU time in `cloudAP.dll`, `dpapisrv.dll`, and
+`bcryptprimitives.dll`.
+
+That gave me a lead: Windows was doing cryptographic work related to
+credentials. The trace covered more than the sign-in, though. Seeing DPAPI
+in the call stack wasn’t enough to show that it was responsible for the
+whole gap.
+
+I reproduced the delay after upgrading FSLogix. I also found
+`LoadCredKeyFromProfile` missing on one host. It tells Windows to load
+credential keys from the roaming profile and is worth checking against
+[Microsoft’s FSLogix guidance for Entra ID](https://learn.microsoft.com/en-us/fslogix/how-to-configure-profile-container-entra-id-hybrid){: target="_blank" rel="noopener"}.
+I didn’t establish that the missing setting caused our delay.
+
+## 3. Check the credential history
 
 Liu traced a similar delay in [*The Five Minute Login Mystery in Azure Virtual Desktop*](https://medium.com/@liusv3l/the-five-minute-login-mystery-in-azure-virtual-desktop-602f1ae41d9d){: target="_blank" rel="noopener"}.
-In that case, Winlogon showed the `Profiles` step taking more than five
-minutes on a slow sign-in, compared with about half a second on a fast one.
-The FSLogix service (`frxsvc`) took about the same time in both. The trace
-showed the User Profile Service (`ProfSvc`) waiting while `lsass.exe` did
-cryptographic work in
+In that case, Winlogon’s `Profiles` step went from about half a second to
+more than five minutes, while the FSLogix service (`frxsvc`) took about the
+same time. The trace showed what the User Profile Service (`ProfSvc`) was waiting for:
+`lsass.exe` was processing credentials in
 `dpapisrv!DPAPISynchronizeMasterKeys` and `dpapisrv!DecryptCredentialHistory`.
-
-## DPAPI master keys and `CREDHIST`
+That happened even with `LoadCredKeyFromProfile` enabled.
 
 The Windows Data Protection API (DPAPI) lets apps protect data such as saved
 credentials. Windows uses **DPAPI master keys** to unlock that data. It keeps
-encrypted credential history in `%APPDATA%\Microsoft\Protect\CREDHIST` so it
-can still unlock older master keys after credentials change.
+encrypted credential history in a file called **`CREDHIST`** at
+`%APPDATA%\Microsoft\Protect\CREDHIST` so it can still unlock older master
+keys after credentials change.
 
-Working through a large credential history can delay sign-in. Liu reported
-roughly one second of processing per key in that case. That’s not a fixed
-rate, and the number of `CREDHIST` entries doesn’t tell you how many keys
-Windows will process at sign-in.
+As I remember it, the colleague with the 25-minute wait had about **800
+`CREDHIST` entries**. In the separate investigation above, Liu reported
+roughly one second of processing per key. That’s not a fixed rate, and the
+number of `CREDHIST` entries doesn’t tell you how many keys Windows will
+process at sign-in. I used the file size to flag profiles worth looking at,
+not to estimate how long sign-in would take.
 
-We also found `LoadCredKeyFromProfile` missing on a session host. That setting
-tells Windows to load credential keys from the roaming profile. It’s worth
-checking [Microsoft’s FSLogix guidance for Entra ID](https://learn.microsoft.com/en-us/fslogix/how-to-configure-profile-container-entra-id-hybrid){: target="_blank" rel="noopener"},
-but we didn’t establish that the missing setting caused our delay. Liu
-reproduced the slow sign-in with it enabled.
-
-## A workaround for FSLogix profiles
+## 4. Check and reset affected FSLogix profiles
 
 [Download `dpapi-cleanup.ps1`]({{ "/downloads/dpapi-cleanup.ps1" | relative_url }})
 
